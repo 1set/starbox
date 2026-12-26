@@ -62,7 +62,7 @@ func TestResetRunState(t *testing.T) {
 	b.Reset()
 	// Every Box field has an explicit lifecycle. New fields must be classified
 	// here so a later feature cannot silently escape the reset contract.
-	retained := strings.Fields("_ mu execTimes name structTag printFunc globals modSet namedMods loadMods modMembers scriptMods modFS dynMods userLog maxOutputEntries maxSteps scriptCache scriptCacheSet policy console")
+	retained := strings.Fields("_ mu execTimes name structTag printFunc globals modSet namedMods loadMods modMembers scriptMods modFS dynMods userLog maxOutputEntries maxOutputBytes maxSteps scriptCache scriptCacheSet policy console")
 	cleared := strings.Fields("hasExec scriptFS modNames result resultSet")
 	fields := map[string]bool{"mac": false}
 	for _, name := range retained {

@@ -131,13 +131,16 @@ Per-call filesystem / network / command / secret gating (what a *loaded* module 
 ```go
 box.SetMaxExecutionSteps(1_000_000) // bound interpreter steps
 box.SetMaxOutputEntries(100)        // cap the number of top-level result entries
+box.SetMaxOutputBytes(64 << 10)     // cap the estimated byte size of returned results
 ```
 
 A run that exceeds the step budget fails with a `starlet.MaxStepsExceededError`.
-A successful run whose returned result has too many entries is withheld with an
-`OutputLimitExceededError`. Both are reachable via `errors.As`, and both apply
-to **every** run path (`Run`, `RunFile`, `RunTimeout`, `RunInspect*`, and the
-`RunnerConfig.Execute()` builder).
+A successful run whose returned result has too many entries or exceeds the byte
+limit is withheld with an `OutputLimitExceededError` or
+`OutputBytesLimitExceededError`. All are reachable via `errors.As`, classified
+by `ClassifyRunError`, survive `Reset()`, and apply to **every** run path
+(`Run`, `RunFile`, `RunTimeout`, `RunInspect*`, and the `RunnerConfig.Execute()`
+builder).
 
 These are cooperative interpreter limits and a count of top-level result
 entries. They do not impose CPU/RSS or output-byte quotas, preempt a blocking

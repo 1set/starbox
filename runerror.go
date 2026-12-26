@@ -101,6 +101,10 @@ func classifyRunErrorKind(err error) RunErrorKind {
 	if errors.As(err, &outLimit) {
 		return RunErrorOutputLimit
 	}
+	var outBytesLimit OutputBytesLimitExceededError
+	if errors.As(err, &outBytesLimit) {
+		return RunErrorOutputLimit
+	}
 	var synErr syntax.Error
 	if errors.As(err, &synErr) {
 		return RunErrorSyntax

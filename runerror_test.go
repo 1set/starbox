@@ -65,6 +65,7 @@ func TestRunErrorKinds(t *testing.T) {
 		{"module_withheld", starbox.RunErrorModuleWithheld, func(b *starbox.Starbox) { b.SetModuleSet(starbox.SafeModuleSet) }, `load("file", "x")`},
 		{"max_steps", starbox.RunErrorMaxSteps, func(b *starbox.Starbox) { b.SetMaxExecutionSteps(1000) }, "s = 0\nfor i in range(100000000):\n\ts += i"},
 		{"output_limit", starbox.RunErrorOutputLimit, func(b *starbox.Starbox) { b.SetMaxOutputEntries(1) }, "a = 1\nb = 2\nc = 3"},
+		{"output_bytes_limit", starbox.RunErrorOutputLimit, func(b *starbox.Starbox) { b.SetMaxOutputBytes(4) }, `s = "toolong"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,6 +105,19 @@ func TestRunErrorPassthrough(t *testing.T) {
 	var mse starlet.MaxStepsExceededError
 	if !errors.As(re, &mse) {
 		t.Error("errors.As should reach MaxStepsExceededError through the RunError")
+	}
+
+	b2 := starbox.New("passthrough-bytes")
+	b2.SetPrintFunc(noopPrint)
+	b2.SetMaxOutputBytes(4)
+	_, err = b2.Run(`s = "exceeds"`)
+	re2 := starbox.ClassifyRunError(err)
+	if re2 == nil || re2.Kind != starbox.RunErrorOutputLimit {
+		t.Fatalf("want output_limit RunError, got %v", re2)
+	}
+	var obe starbox.OutputBytesLimitExceededError
+	if !errors.As(re2, &obe) {
+		t.Error("errors.As should reach OutputBytesLimitExceededError through the RunError")
 	}
 }
 
