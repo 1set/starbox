@@ -3,12 +3,15 @@ package starbox
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"path"
+	"reflect"
 	"sort"
 	"time"
 
 	"github.com/1set/starlet"
 	"github.com/psanford/memfs"
+	"go.starlark.net/starlark"
 )
 
 // Run executes a script and returns the converted output.
@@ -143,19 +146,159 @@ func (e OutputLimitExceededError) Error() string {
 	return fmt.Sprintf("output exceeded the entry limit (%d > %d)", e.Count, e.Limit)
 }
 
-// applyOutputLimit enforces the configured max output-entry count on a
-// successful run's result: a result with more than the limit entries is
-// withheld and a typed OutputLimitExceededError is returned instead. A zero
-// limit (the default) means unlimited. It is a post-hoc policy gate on the
-// result, not a memory guard - SetMaxExecutionSteps bounds resource use.
+// OutputBytesLimitExceededError marks a run whose returned result exceeded the
+// configured output byte limit (SetMaxOutputBytes). It is reachable via
+// errors.As and classified under RunErrorOutputLimit by ClassifyRunError.
+type OutputBytesLimitExceededError struct {
+	Limit uint64 // the configured maximum result payload size in bytes
+	Bytes uint64 // the measured byte count when the limit was exceeded
+}
+
+// Error returns the error message.
+func (e OutputBytesLimitExceededError) Error() string {
+	return fmt.Sprintf("output exceeded the byte limit (%d > %d)", e.Bytes, e.Limit)
+}
+
+// applyOutputLimit enforces the configured max output-entry and max output-byte
+// limits on a successful run's result: a result exceeding either limit is
+// withheld and a typed OutputLimitExceededError or
+// OutputBytesLimitExceededError is returned instead. A zero limit (the default)
+// means unlimited. Both are post-hoc policy gates on the returned result, not
+// in-flight memory guards - use SetMaxExecutionSteps (or worker isolation) to
+// bound execution resources.
 func (s *Starbox) applyOutputLimit(out starlet.StringAnyMap, err error) (starlet.StringAnyMap, error) {
-	if err != nil || s.maxOutputEntries == 0 {
+	if err != nil {
 		return out, err
 	}
-	if n := uint(len(out)); n > s.maxOutputEntries {
-		return nil, OutputLimitExceededError{Limit: s.maxOutputEntries, Count: n}
+	if s.maxOutputEntries > 0 {
+		if n := uint(len(out)); n > s.maxOutputEntries {
+			return nil, OutputLimitExceededError{Limit: s.maxOutputEntries, Count: n}
+		}
 	}
-	return out, err
+	if s.maxOutputBytes > 0 {
+		if n := measureOutputBytes(out, s.maxOutputBytes); n > s.maxOutputBytes {
+			return nil, OutputBytesLimitExceededError{Limit: s.maxOutputBytes, Bytes: n}
+		}
+	}
+	return out, nil
+}
+
+type outputByteCounter struct {
+	limit uint64
+	total uint64
+	seen  map[uintptr]struct{}
+}
+
+func (c *outputByteCounter) add(n uint64) bool {
+	if n > ^uint64(0)-c.total {
+		c.total = ^uint64(0)
+	} else {
+		c.total += n
+	}
+	return c.total > c.limit
+}
+
+func (c *outputByteCounter) enterPtr(ptr uintptr) bool {
+	if _, ok := c.seen[ptr]; ok {
+		return false
+	}
+	c.seen[ptr] = struct{}{}
+	return true
+}
+
+func measureOutputBytes(out starlet.StringAnyMap, limit uint64) uint64 {
+	c := outputByteCounter{
+		limit: limit,
+		seen:  make(map[uintptr]struct{}),
+	}
+	keys := make([]string, 0, len(out))
+	for k := range out {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if c.add(uint64(len(k))) || c.measure(out[k]) {
+			return c.total
+		}
+	}
+	return c.total
+}
+
+func (c *outputByteCounter) measure(v interface{}) bool {
+	switch x := v.(type) {
+	case nil:
+		return c.add(4)
+	case string:
+		return c.add(uint64(len(x)))
+	case []byte:
+		return c.add(uint64(len(x)))
+	case bool:
+		return c.add(1)
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return c.add(8)
+	case *big.Int:
+		if x == nil {
+			return c.add(4)
+		}
+		return c.add(uint64(len(x.String())))
+	case starlark.String:
+		return c.add(uint64(len(string(x))))
+	case starlark.Bytes:
+		return c.add(uint64(len(string(x))))
+	case starlark.Value:
+		return c.add(uint64(len(x.String())))
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		if c.add(2) {
+			return true
+		}
+		if rv.Kind() == reflect.Slice && rv.Len() > 0 {
+			ptr := rv.Pointer()
+			if !c.enterPtr(ptr) {
+				return false
+			}
+			defer delete(c.seen, ptr)
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if c.measure(rv.Index(i).Interface()) {
+				return true
+			}
+		}
+		return false
+	case reflect.Map:
+		if c.add(2) {
+			return true
+		}
+		if !rv.IsNil() {
+			ptr := rv.Pointer()
+			if !c.enterPtr(ptr) {
+				return false
+			}
+			defer delete(c.seen, ptr)
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			if c.measure(iter.Key().Interface()) || c.measure(iter.Value().Interface()) {
+				return true
+			}
+		}
+		return false
+	case reflect.Ptr:
+		if rv.IsNil() {
+			return c.add(4)
+		}
+		ptr := rv.Pointer()
+		if !c.enterPtr(ptr) {
+			return false
+		}
+		defer delete(c.seen, ptr)
+		return c.measure(rv.Elem().Interface())
+	default:
+		return c.add(uint64(len(fmt.Sprint(v))))
+	}
 }
 
 // markRun records the start of a run: it bumps the run counter and clears the

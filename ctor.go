@@ -55,6 +55,7 @@ type Starbox struct {
 	result           starlark.Value
 	resultSet        bool
 	maxOutputEntries uint
+	maxOutputBytes   uint64
 	maxSteps         uint64
 	scriptCache      starlet.ByteCache
 	scriptCacheSet   bool
@@ -204,6 +205,25 @@ func (s *Starbox) SetMaxOutputEntries(n uint) {
 		return
 	}
 	s.maxOutputEntries = n
+}
+
+// SetMaxOutputBytes sets the maximum estimated byte size of a run's returned
+// result map; 0 (the default) means unlimited. A run whose result exceeds the
+// limit is aborted with an OutputBytesLimitExceededError (reachable via
+// errors.As and classified as RunErrorOutputLimit) and its result is withheld.
+// Accounting sums UTF-8 string/byte lengths, numeric/boolean scalar widths, and
+// recursive map/slice elements deterministically with cycle protection, and
+// stops early once the limit is exceeded. Like SetMaxOutputEntries, this is a
+// post-hoc policy gate on returned results, survives Reset, and is rejected
+// after execution.
+func (s *Starbox) SetMaxOutputBytes(n uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.deniedAfterExec("set max output bytes") {
+		return
+	}
+	s.maxOutputBytes = n
 }
 
 // GetModuleNames returns the names of the modules loaded after execution.

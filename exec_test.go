@@ -1,9 +1,11 @@
 package starbox_test
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -820,6 +822,12 @@ func TestSetAddRunPanic(t *testing.T) {
 			},
 		},
 		{
+			name: "set max output bytes",
+			fn: func(b *starbox.Starbox) {
+				b.SetMaxOutputBytes(1024)
+			},
+		},
+		{
 			name: "enable console capture",
 			fn: func(b *starbox.Starbox) {
 				b.EnableConsoleCapture()
@@ -892,6 +900,183 @@ func TestSetterAfterExecIsFailClosed(t *testing.T) {
 	if len(out) < 3 {
 		t.Fatalf("expected at least 3 outputs, got %v", out)
 	}
+
+	b2 := starbox.New("fail-closed-bytes")
+	b2.SetPrintFunc(noopPrint)
+	if _, err := b2.Run(`a = "ok"`); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	b2.SetMaxOutputBytes(1) // after execution -> must be ignored, not applied
+	out2, err := b2.Run(`s = "hello world"`)
+	if err != nil {
+		t.Fatalf("post-exec SetMaxOutputBytes was wrongly applied (fail-open): %v", err)
+	}
+	if out2["s"] != "hello world" {
+		t.Fatalf("expected s=hello world, got %v", out2)
+	}
+}
+
+func TestOutputBytesLimit(t *testing.T) {
+	t.Run("exact boundary and over limit", func(t *testing.T) {
+		// Key "s" (1 byte) + value "hello" (5 bytes) = 6 bytes.
+		b := starbox.New("bytes-exact")
+		b.SetPrintFunc(noopPrint)
+		b.SetMaxOutputBytes(6)
+		out, err := b.Run(`s = "hello"`)
+		if err != nil {
+			t.Fatalf("exact byte limit should pass: %v", err)
+		}
+		if out["s"] != "hello" {
+			t.Fatalf("want s=hello, got %v", out["s"])
+		}
+
+		b2 := starbox.New("bytes-over")
+		b2.SetPrintFunc(noopPrint)
+		b2.SetMaxOutputBytes(5)
+		out, err = b2.Run(`s = "hello"`)
+		if err == nil {
+			t.Fatalf("expected OutputBytesLimitExceededError, got nil (out=%v)", out)
+		}
+		if out != nil {
+			t.Errorf("oversized result must be withheld, got %v", out)
+		}
+		var oe starbox.OutputBytesLimitExceededError
+		if !errors.As(err, &oe) {
+			t.Fatalf("want OutputBytesLimitExceededError, got %T: %v", err, err)
+		}
+		if oe.Limit != 5 || oe.Bytes != 6 {
+			t.Errorf("got Limit=%d Bytes=%d, want Limit=5 Bytes=6", oe.Limit, oe.Bytes)
+		}
+		if !strings.Contains(err.Error(), "byte limit") {
+			t.Errorf("error message = %q, want mention of byte limit", err.Error())
+		}
+	})
+
+	t.Run("zero means unlimited", func(t *testing.T) {
+		b := starbox.New("bytes-unlimited")
+		b.SetPrintFunc(noopPrint)
+		b.SetMaxOutputBytes(0)
+		out, err := b.Run(`s = "x" * 1024`)
+		if err != nil || len(out["s"].(string)) != 1024 {
+			t.Fatalf("unlimited run failed: err=%v out=%v", err, out)
+		}
+	})
+
+	t.Run("enforced across execution entry points", func(t *testing.T) {
+		script := `s = "0123456789"`
+		assertExceeded := func(t *testing.T, out starlet.StringAnyMap, err error) {
+			t.Helper()
+			var oe starbox.OutputBytesLimitExceededError
+			if !errors.As(err, &oe) || out != nil {
+				t.Fatalf("want withheld OutputBytesLimitExceededError, got out=%v err=%v", out, err)
+			}
+		}
+
+		// RunFile
+		fs := memfs.New()
+		_ = fs.WriteFile("big.star", []byte(script), 0644)
+		bf := starbox.New("bytes-file")
+		bf.SetPrintFunc(noopPrint)
+		bf.SetFS(fs)
+		bf.SetMaxOutputBytes(4)
+		out, err := bf.RunFile("big.star")
+		assertExceeded(t, out, err)
+
+		// RunTimeout
+		bt := starbox.New("bytes-timeout")
+		bt.SetPrintFunc(noopPrint)
+		bt.SetMaxOutputBytes(4)
+		out, err = bt.RunTimeout(script, time.Second)
+		assertExceeded(t, out, err)
+
+		// RunInspect
+		bi := starbox.New("bytes-inspect")
+		bi.SetPrintFunc(noopPrint)
+		bi.SetMaxOutputBytes(4)
+		out, err = bi.RunInspect(script)
+		assertExceeded(t, out, err)
+
+		// RunInspectIf
+		bif := starbox.New("bytes-inspect-if")
+		bif.SetPrintFunc(noopPrint)
+		bif.SetMaxOutputBytes(4)
+		out, err = bif.RunInspectIf(script, func(starlet.StringAnyMap, error) bool { return false })
+		assertExceeded(t, out, err)
+
+		// RunnerConfig.Execute
+		br := starbox.New("bytes-runner")
+		br.SetPrintFunc(noopPrint)
+		br.SetMaxOutputBytes(4)
+		out, err = br.CreateRunConfig().Script(script).Execute()
+		assertExceeded(t, out, err)
+	})
+
+	t.Run("survives Reset", func(t *testing.T) {
+		b := starbox.New("bytes-reset")
+		b.SetPrintFunc(noopPrint)
+		b.SetMaxOutputBytes(5)
+		var oe starbox.OutputBytesLimitExceededError
+		if _, err := b.Run(`s = "123456"`); !errors.As(err, &oe) {
+			t.Fatalf("first run: want OutputBytesLimitExceededError, got %v", err)
+		}
+		b.Reset()
+		if _, err := b.Run(`s = "123456"`); !errors.As(err, &oe) {
+			t.Fatalf("after Reset: byte limit was dropped, got %v", err)
+		}
+	})
+
+	t.Run("entry limit takes precedence when both exceeded", func(t *testing.T) {
+		b := starbox.New("bytes-precedence")
+		b.SetPrintFunc(noopPrint)
+		b.SetMaxOutputEntries(1)
+		b.SetMaxOutputBytes(4)
+		_, err := b.Run("a = '123456'\nb = '123456'")
+		var entryErr starbox.OutputLimitExceededError
+		if !errors.As(err, &entryErr) {
+			t.Fatalf("want OutputLimitExceededError first, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("nested structures and big ints and raw starlark output", func(t *testing.T) {
+		// Nested dict + list + big int
+		b := starbox.New("bytes-nested")
+		b.SetPrintFunc(noopPrint)
+		b.SetMaxOutputBytes(64)
+		_, err := b.Run(hereDoc(`
+			big = 1 << 300
+			nested = {"k": ["a" * 30, "b" * 30], "n": big}
+		`))
+		var oe starbox.OutputBytesLimitExceededError
+		if !errors.As(err, &oe) {
+			t.Fatalf("nested payload should exceed byte limit, got %v", err)
+		}
+
+		// Exponentially shared Starlark list (billion-laughs style DAG) stops early
+		b2 := starbox.New("bytes-dag")
+		b2.SetPrintFunc(noopPrint)
+		b2.SetMaxOutputBytes(128)
+		_, err = b2.Run(hereDoc(`
+			x = ["payload"]
+			x = [x, x]
+			x = [x, x]
+			x = [x, x]
+			x = [x, x]
+			x = [x, x]
+		`))
+		if !errors.As(err, &oe) {
+			t.Fatalf("shared list payload should exceed byte limit, got %v", err)
+		}
+
+		// Raw Starlark output (output conversion disabled)
+		b3 := starbox.New("bytes-raw")
+		b3.SetPrintFunc(noopPrint)
+		b3.GetMachine().SetOutputConversionEnabled(false)
+		b3.SetMaxOutputBytes(10)
+		_, err = b3.Run(`s = "0123456789abcdef"`)
+		if !errors.As(err, &oe) {
+			t.Fatalf("raw starlark string should exceed byte limit, got %v", err)
+		}
+	})
 }
 
 func TestSetAddPrepareError(t *testing.T) {
