@@ -284,6 +284,15 @@ func TestCombinedOutputBoundary(t *testing.T) {
 	if !errors.Is(err, ErrOutputLimit) || len(result.Stdout)+len(result.Stderr) != 97 {
 		t.Fatalf("flood bytes=%d err=%v", len(result.Stdout)+len(result.Stderr), err)
 	}
+	if got := resolveOutputCause(nil, true); !errors.Is(got, ErrOutputLimit) {
+		t.Fatalf("late truncation lost: %v", got)
+	}
+	if got := resolveOutputCause(context.DeadlineExceeded, true); !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("primary cause overwritten: %v", got)
+	}
+	if got := resolveOutputCause(nil, false); got != nil {
+		t.Fatalf("unexpected cause: %v", got)
+	}
 }
 
 func TestNoncooperativeChildStopsAndClosesInput(t *testing.T) {

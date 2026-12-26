@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -70,11 +69,11 @@ func New(config Config) (*Runner, error) {
 		config.MaxRequestBytes == int64(^uint64(0)>>1) || config.MaxOutputBytes <= 0 {
 		return nil, fmt.Errorf("worker requires an absolute executable and positive finite budgets")
 	}
-	r := &Runner{config: config, args: []string{"--protocol=1", "--max-input=" + strconv.FormatInt(config.MaxRequestBytes, 10)}, env: []string{}}
-	if runtime.GOOS == "windows" {
-		r.env = append(r.env, "SystemRoot="+os.Getenv("SystemRoot"))
-	}
-	return r, nil
+	return &Runner{
+		config: config,
+		args:   []string{"--protocol=1", "--max-input=" + strconv.FormatInt(config.MaxRequestBytes, 10)},
+		env:    defaultEnv(),
+	}, nil
 }
 
 // Run covers startup, stdin, parsing, execution and transport with an external
@@ -98,9 +97,6 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	}
 	if int64(len(payload)) > r.config.MaxRequestBytes {
 		return result, ErrInputLimit
-	}
-	if err = ctx.Err(); err != nil {
-		return result, err
 	}
 	dir, err := os.MkdirTemp("", "starbox-worker-")
 	if err != nil {
@@ -177,9 +173,7 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	result.Stdout = captured.stdout.Bytes()
 	result.Stderr = captured.stderr.Bytes()
 	result.OutputTruncated = captured.truncated
-	if cause == nil && captured.truncated {
-		cause = ErrOutputLimit
-	}
+	cause = resolveOutputCause(cause, captured.truncated)
 	if cause != nil {
 		return result, cause
 	}
@@ -204,6 +198,15 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	}
 	result.Payload = response.Result
 	return result, nil
+}
+
+// resolveOutputCause preserves an earlier termination cause and upgrades an
+// otherwise clean exit when pipe draining observed output truncation.
+func resolveOutputCause(cause error, truncated bool) error {
+	if cause == nil && truncated {
+		return ErrOutputLimit
+	}
+	return cause
 }
 
 // Bound parent cleanup if an uncontained descendant holds a pipe open. Closing
