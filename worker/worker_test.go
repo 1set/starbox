@@ -528,6 +528,7 @@ func TestCleanupClosesRealBlockedPipes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			readerPipe := trackPipe(reader)
 			done := make(chan struct{})
 			readError := make(chan error, 1)
 			go func() { _, err := io.Copy(io.Discard, reader); readError <- err; close(done) }()
@@ -536,7 +537,7 @@ func TestCleanupClosesRealBlockedPipes(t *testing.T) {
 				cancel()
 			}
 			start := time.Now()
-			got := finishIO(ctx, done, func() { _ = reader.Close() }, prior)
+			got := finishIO(ctx, done, readerPipe.close, prior)
 			cancel()
 			_ = writer.Close()
 			if prior != nil {

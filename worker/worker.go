@@ -104,7 +104,11 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	}
 	defer os.RemoveAll(dir)
 	files := make([]*os.File, 0, 6)
+	var tracked []*pipeFile
 	closeFiles := func() {
+		for _, p := range tracked {
+			p.close()
+		}
 		for _, file := range files {
 			_ = file.Close()
 		}
@@ -118,6 +122,9 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 		files = append(files, read, write)
 	}
 	inR, inW, outR, outW, errR, errW := files[0], files[1], files[2], files[3], files[4], files[5]
+	inWPipe, outRPipe, errRPipe := trackPipe(inW), trackPipe(outR), trackPipe(errR)
+	tracked = []*pipeFile{inWPipe, outRPipe, errRPipe}
+	files = []*os.File{inR, outW, errW}
 	// The executable comes from trusted host configuration; argv contains only
 	// fixed protocol options. Request data travels on stdin, never through a shell.
 	cmd := exec.Command(r.config.Executable, r.args...)
@@ -144,7 +151,7 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	}
 	go copyStream(outR, &captured.stdout)
 	go copyStream(errR, &captured.stderr)
-	go func() { defer group.Done(); _, e := inW.Write(payload); _ = inW.Close(); pipeErrors <- e }()
+	go func() { defer group.Done(); _, e := inW.Write(payload); inWPipe.close(); pipeErrors <- e }()
 	ioDone := make(chan struct{})
 	go func() { group.Wait(); close(ioDone) }()
 	// Manual pipes avoid Cmd.Wait closing readers before final bytes are consumed.
@@ -166,7 +173,7 @@ func (r *Runner) Run(ctx context.Context, request Request) (result Result, err e
 	if result.Reaped {
 		result.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	_ = inW.Close()
+	inWPipe.close()
 	cause = finishIO(ctx, ioDone, closeFiles, cause)
 	closeFiles()
 	result.PipesClosed = true
